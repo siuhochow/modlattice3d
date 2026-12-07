@@ -21,7 +21,6 @@ def fibonacci_hemisphere(num_directions: int) -> np.ndarray:
         raise ValueError("num_directions must be >= 3 for 3D space.")
     golden_ratio = (1.0 + math.sqrt(5.0)) / 2.0
     indices = np.arange(num_directions, dtype=np.float64) + 0.5
-    # Restrict z to [0.05, 0.98] (upper hemisphere) to prevent antiparallel redundancy
     z = 1.0 - (indices / num_directions) * 0.95
     r = np.sqrt(np.maximum(0.0, 1.0 - z * z))
     theta = 2.0 * math.pi * indices / golden_ratio
@@ -43,18 +42,15 @@ def generate_coprime_wavelengths(
     """
     if num_periods < 3:
         raise ValueError("num_periods must be >= 3.")
-    # Start from prime-inspired geometric progression
     primes = [47, 61, 83, 107, 139, 179, 229, 293, 373, 479, 613, 787, 1009, 1297, 1663, 2131]
     if num_periods <= len(primes):
         raw = np.array(primes[:num_periods], dtype=np.float64)
-        # Rescale to [min_wavelength, max_wavelength]
         if num_periods == 1:
             return np.array([min_wavelength])
         norm = (raw - raw[0]) / (raw[-1] - raw[0])
         return min_wavelength + norm * (max_wavelength - min_wavelength)
     else:
         base = np.geomspace(min_wavelength, max_wavelength, num_periods)
-        # Slight irrational perturbation to avoid harmonic resonance
         jitter = 1.0 + 0.013 * np.sin(np.arange(num_periods) * math.pi * (math.sqrt(5) - 1))
         return base * jitter
 
@@ -63,13 +59,6 @@ class MultiPeriodicGridEncoder(nn.Module):
     """
     Drop-in PyTorch module encoding 3D coordinates x into multi-periodic
     modular phase embeddings [cos(phi), sin(phi)] with optional linear projection.
-
-    Args:
-        num_periods (int): Number of directional modular channels K (must be > 3 for relocalization).
-        min_wavelength (float): Shortest spatial wavelength lambda_min (in scene units, e.g., meters).
-        max_wavelength (float): Longest spatial wavelength lambda_max.
-        embed_dim (int, optional): If provided, adds a learnable projection to embed_dim.
-        learnable_geometry (bool): Keep False if exact algebraic relocalization is required.
     """
 
     def __init__(
@@ -101,7 +90,7 @@ class MultiPeriodicGridEncoder(nn.Module):
 
     def encode_phases(self, coords: torch.Tensor) -> torch.Tensor:
         """Return wrapped phases phi in [0, 2*pi) of shape (..., K)."""
-        proj = torch.matmul(coords, self.H.transpose(-1, -2))  # (..., K)
+        proj = torch.matmul(coords, self.H.transpose(-1, -2))
         phases = (2.0 * math.pi / self.wavelengths) * proj
         return torch.remainder(phases, 2.0 * math.pi)
 
@@ -118,10 +107,7 @@ class MultiPeriodicGridEncoder(nn.Module):
 
     @torch.no_grad()
     def raw_embedding_to_remainders(self, raw_emb: torch.Tensor) -> torch.Tensor:
-        """
-        Extract wrapped spatial remainders r in [0, lambda_k) from (possibly noisy)
-        predicted [cos(phi), sin(phi)] embeddings of shape (..., 2*K).
-        """
+        """Extract wrapped spatial remainders r in [0, lambda_k) from [cos(phi), sin(phi)]."""
         cos_phi, sin_phi = torch.chunk(raw_emb, 2, dim=-1)
         phi = torch.atan2(sin_phi, cos_phi)
         phi = torch.remainder(phi, 2.0 * math.pi)

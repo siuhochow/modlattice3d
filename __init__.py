@@ -1,6 +1,8 @@
 """
-modlattice3d: Multi-Periodic Modular Lattice Plugin for 3D Spatial Intelligence & World Models.
+modlattice3d (v0.2.0): Multi-Periodic Modular Lattice Plugin for 3D Spatial Intelligence & World Models.
 """
+
+__version__ = "0.2.0"
 
 from .encoding import MultiPeriodicGridEncoder, fibonacci_hemisphere, generate_coprime_wavelengths
 from .lattice_solver import (
@@ -19,6 +21,7 @@ from .dual_quaternion import (
 from .world_model_plugin import SpatialWorldModelPlugin
 
 __all__ = [
+    "__version__",
     "MultiPeriodicGridEncoder",
     "ModularLatticeRelocalizer",
     "E8LatticeQuantizer",

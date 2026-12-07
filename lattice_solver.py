@@ -1,9 +1,11 @@
 """
-High-Dimensional Euclidean Lattice Relocalizer (CRT + LLL + Sphere Decoding).
+High-Dimensional Euclidean Lattice Relocalizer (CRT + LLL + Sphere Decoding + Dual-Gate).
 
-Recovers global integer cycle ambiguities N in Z^K and drift-free 3D positions x
-from noisy multi-periodic modular remainders r, while computing an orthogonal
-null-space consistency residual to flag geometric/physical hallucinations.
+v0.2 Upgrade:
+  Adds Dual-Gate Hallucination Protection combining:
+    1) Orthogonal Null-Space Consistency Gate (||U_perp^T (Lambda N + r)||_2 <= tau_null)
+    2) Kinematic / Lattice-Aliasing Jump Gate (||x_hat - x_prior||_2 <= max_kinematic_jump)
+  Eliminates both out-of-manifold geometric hallucinations and rare far-field lattice aliasing.
 """
 
 import numpy as np
@@ -37,7 +39,6 @@ def lll_reduce(B: np.ndarray, delta: float = 0.99) -> tuple[np.ndarray, np.ndarr
 
     k = 1
     while k < n:
-        # 1. Size reduction
         for j in range(k - 1, -1, -1):
             if abs(mu[k, j]) > 0.5:
                 q = int(np.round(mu[k, j]))
@@ -45,7 +46,6 @@ def lll_reduce(B: np.ndarray, delta: float = 0.99) -> tuple[np.ndarray, np.ndarr
                 T[:, k] -= q * T[:, j]
                 B_star, mu = gram_schmidt(B_red)
 
-        # 2. Lovasz swap condition
         norm_k = float(np.dot(B_star[:, k], B_star[:, k]))
         norm_km1 = float(np.dot(B_star[:, k - 1], B_star[:, k - 1]))
         if norm_k >= (delta - mu[k, k - 1] ** 2) * norm_km1:
@@ -82,11 +82,9 @@ def schnorr_euchner_sphere_decode(
 ) -> tuple[np.ndarray, float]:
     """
     Exact Schnorr-Euchner Sphere Decoder on the LLL-reduced square basis B_red.
-    Uses Babai solution to initialize the tight search radius, guaranteeing the
-    exact global CVP / MAP integer optimum within the node budget.
+    Uses Babai solution to initialize the tight search radius.
     """
     n = B_red.shape[1]
-    # QR factorization: B_red = Q @ R, with R upper triangular and positive diagonal
     Q, R = np.linalg.qr(B_red)
     signs = np.sign(np.diag(R))
     signs[signs == 0] = 1.0
@@ -95,7 +93,6 @@ def schnorr_euchner_sphere_decode(
 
     y_rot = Q.T @ y
 
-    # Initialize best solution with Babai nearest plane
     _, c_best = babai_nearest_plane(B_red, T, y)
     best_dist_sq = float(np.sum((R @ c_best - y_rot) ** 2))
     c_curr = np.zeros(n, dtype=np.int64)
@@ -108,7 +105,6 @@ def schnorr_euchner_sphere_decode(
             return
         nodes_visited += 1
 
-        # Compute center for coordinate c_curr[level]
         rhs = y_rot[level]
         if level < n - 1:
             rhs -= float(np.dot(R[level, level + 1 :], c_curr[level + 1 :]))
@@ -116,7 +112,6 @@ def schnorr_euchner_sphere_decode(
         center = rhs / r_ii
         c0 = int(np.round(center))
 
-        # Enumerate integers in Schnorr-Euchner zig-zag order outward from center
         step = 1 if center >= c0 else -1
         delta_k = 0
         while True:
@@ -133,7 +128,6 @@ def schnorr_euchner_sphere_decode(
             else:
                 dfs(level - 1, new_dist_sq)
 
-            # Next zig-zag candidate
             if delta_k == 0:
                 delta_k = step
             elif delta_k * step > 0:
@@ -147,27 +141,27 @@ def schnorr_euchner_sphere_decode(
 
 class ModularLatticeRelocalizer:
     """
-    MAP High-Dimensional Lattice Relocalizer for Multi-Periodic Spatial Models.
-
-    Decomposes R^K into:
-      - Orthogonal null space U_perp (K x (K-d)): cancels continuous x, exposes
-        pure modular cycle consistency constraints & hallucination residual.
-      - Column space U_par (K x d): incorporates soft prior x_prior (from drifted
-        odometry or previous rollout step) to form a square K x K MAP lattice.
+    MAP High-Dimensional Lattice Relocalizer with Dual-Gate Hallucination Protection.
 
     Args:
         H (np.ndarray | torch.Tensor): (K, d) observation direction matrix.
         wavelengths (np.ndarray | torch.Tensor): (K,) spatial wavelengths.
-        obs_sigma (float): Expected phase observation noise std (in scene units).
-        prior_sigma (float): Uncertainty std of prior pose estimate (e.g. max drift scale).
+        obs_sigma (float): Expected phase observation noise std (scene units).
+        prior_sigma (float): Uncertainty std of prior pose estimate.
+        null_threshold (float | None): Max allowed null-space residual ||U_perp^T (Lambda N + r)||_2.
+            If None, can be calibrated via `calibrate_null_threshold()` or passed per call.
+        max_kinematic_jump (float | None): Max physically plausible correction ||x_hat - x_prior||_2.
+            Blocks far-field lattice aliasing hallucinations while permitting bounded blackout recovery.
     """
 
     def __init__(
         self,
         H,
         wavelengths,
-        obs_sigma: float = 0.25,
-        prior_sigma: float = 15.0,
+        obs_sigma: float = 0.20,
+        prior_sigma: float = 14.0,
+        null_threshold: float | None = None,
+        max_kinematic_jump: float | None = None,
     ):
         self.H = H.detach().cpu().numpy().astype(np.float64) if isinstance(H, torch.Tensor) else np.asarray(H, dtype=np.float64)
         self.wavelengths = (
@@ -181,15 +175,16 @@ class ModularLatticeRelocalizer:
         self.m = self.K - self.d
         self.Lambda = np.diag(self.wavelengths)
 
-        # Full QR decomposition of H gives orthonormal bases for col(H) and null(H^T)
         Q_full, _ = np.linalg.qr(self.H, mode="complete")
-        self.U_par = Q_full[:, : self.d]    # (K, d) spans col(H)
-        self.U_perp = Q_full[:, self.d :]   # (K, K-d) spans left null space of H
+        self.U_par = Q_full[:, : self.d]
+        self.U_perp = Q_full[:, self.d :]
         self.P_perp = self.U_perp @ self.U_perp.T
         self.H_pinv = np.linalg.pinv(self.H)
 
         self.obs_sigma = float(obs_sigma)
         self.prior_sigma = float(prior_sigma)
+        self.null_threshold = float(null_threshold) if null_threshold is not None else None
+        self.max_kinematic_jump = float(max_kinematic_jump) if max_kinematic_jump is not None else None
         self._build_reduced_lattice(self.obs_sigma, self.prior_sigma)
 
     def _build_reduced_lattice(self, obs_sigma: float, prior_sigma: float):
@@ -199,34 +194,61 @@ class ModularLatticeRelocalizer:
         self.B_map = np.vstack([
             self.w_perp * (self.U_perp.T @ self.Lambda),
             self.w_par * (self.U_par.T @ self.Lambda),
-        ])  # (K, K) full-rank square matrix
+        ])
         self.B_red, self.T = lll_reduce(self.B_map, delta=0.99)
         self.approx_packing_radius = 0.5 * float(np.min(np.linalg.norm(self.B_red, axis=0)))
+
+    def calibrate_null_threshold(
+        self,
+        obs_sigma: float | None = None,
+        percentile: float = 99.0,
+        num_samples: int = 300,
+        seed: int | None = 42,
+    ) -> float:
+        """
+        Empirically calibrate the orthogonal null-space hallucination threshold
+        using Monte Carlo samples from the chi-distributed projected noise ||U_perp^T eps||_2.
+        """
+        sigma = self.obs_sigma if obs_sigma is None else float(obs_sigma)
+        rng = np.random.default_rng(seed)
+        residuals = []
+        for _ in range(num_samples):
+            x_rand = rng.uniform(-25.0, 25.0, size=self.d)
+            r_clean = np.mod(self.H @ x_rand + rng.normal(0.0, sigma, size=self.K), self.wavelengths)
+            out = self.relocalize_single(r_clean, x_prior=x_rand, method="sphere", apply_dual_gate=False)
+            residuals.append(out["null_residual"])
+        self.null_threshold = float(np.percentile(residuals, percentile))
+        return self.null_threshold
 
     def relocalize_single(
         self,
         r_obs: np.ndarray,
         x_prior: np.ndarray | None = None,
         method: str = "sphere",
+        apply_dual_gate: bool = True,
+        null_threshold: float | None = None,
+        max_kinematic_jump: float | None = None,
     ) -> dict:
         """
-        Recover global 3D position x_hat, integer cycle vector N_hat, and
-        null-space consistency residual from a single remainder vector r_obs (K,).
+        Recover global 3D position x_hat, integer cycle vector N_hat, and Dual-Gate verdict.
 
-        Args:
-            r_obs: Wrapped spatial remainders in [0, lambda_k), shape (K,).
-            x_prior: Optional drifted prior position (d,). Defaults to origin (blind relocalization).
-            method: "sphere" (exact MAP via LLL + Schnorr-Euchner), "babai" (fast approx), or "naive".
+        Returns dict:
+          - x_hat: Raw lattice-decoded 3D coordinate.
+          - x_safe: Dual-gate protected 3D coordinate (reverts to x_prior if rejected).
+          - N_hat: Recovered integer cycle vector in Z^K.
+          - null_residual: Orthogonal null-space geometric residual (scene units).
+          - jump_distance: ||x_hat - x_prior||_2 (0.0 if x_prior is None).
+          - accepted: True if candidate passes active Dual-Gate checks.
+          - gate_reason: "ok", "null_space_rejected", "kinematic_jump_rejected", or "both_rejected".
+          - unwrapped: Lambda @ N_hat + r_obs.
         """
         r_obs = np.asarray(r_obs, dtype=np.float64)
-        if x_prior is None:
-            x_prior = np.zeros(self.d, dtype=np.float64)
-        else:
-            x_prior = np.asarray(x_prior, dtype=np.float64)
+        has_prior = x_prior is not None
+        prior_vec = np.zeros(self.d, dtype=np.float64) if not has_prior else np.asarray(x_prior, dtype=np.float64)
 
         y_map = np.concatenate([
             -self.w_perp * (self.U_perp.T @ r_obs),
-            self.w_par * (self.U_par.T @ (self.H @ x_prior - r_obs)),
+            self.w_par * (self.U_par.T @ (self.H @ prior_vec - r_obs)),
         ])
 
         if method == "sphere":
@@ -240,13 +262,39 @@ class ModularLatticeRelocalizer:
 
         unwrapped = self.Lambda @ N_hat + r_obs
         x_hat = self.H_pinv @ unwrapped
-        # Null-space residual ||U_perp^T (Lambda N + r)||_2 measures geometric consistency
         null_residual = float(np.linalg.norm(self.U_perp.T @ unwrapped))
+        jump_distance = float(np.linalg.norm(x_hat - prior_vec)) if has_prior else 0.0
+
+        # Dual-Gate Verification
+        tau_null = self.null_threshold if null_threshold is None else float(null_threshold)
+        tau_jump = self.max_kinematic_jump if max_kinematic_jump is None else float(max_kinematic_jump)
+
+        null_fail = apply_dual_gate and (tau_null is not None) and (null_residual > tau_null)
+        jump_fail = apply_dual_gate and has_prior and (tau_jump is not None) and (jump_distance > tau_jump)
+
+        if null_fail and jump_fail:
+            accepted = False
+            gate_reason = "both_rejected"
+        elif null_fail:
+            accepted = False
+            gate_reason = "null_space_rejected"
+        elif jump_fail:
+            accepted = False
+            gate_reason = "kinematic_jump_rejected"
+        else:
+            accepted = True
+            gate_reason = "ok"
+
+        x_safe = x_hat if (accepted or not has_prior) else prior_vec
 
         return {
             "x_hat": x_hat,
+            "x_safe": x_safe,
             "N_hat": N_hat,
             "null_residual": null_residual,
+            "jump_distance": jump_distance,
+            "accepted": accepted,
+            "gate_reason": gate_reason,
             "unwrapped": unwrapped,
         }
 
@@ -255,26 +303,42 @@ class ModularLatticeRelocalizer:
         r_obs_batch: torch.Tensor,
         x_prior_batch: torch.Tensor | None = None,
         method: str = "sphere",
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Batch PyTorch wrapper returning (x_hat, N_hat, null_residuals)."""
+        apply_dual_gate: bool = True,
+        null_threshold: float | None = None,
+        max_kinematic_jump: float | None = None,
+    ) -> dict[str, torch.Tensor]:
+        """Batch PyTorch wrapper returning x_hat, x_safe, N_hat, null_residual, jump_distance, accepted."""
         device = r_obs_batch.device
         dtype = r_obs_batch.dtype
         orig_shape = r_obs_batch.shape[:-1]
         r_flat = r_obs_batch.detach().cpu().numpy().reshape(-1, self.K)
 
-        if x_prior_batch is not None:
-            p_flat = x_prior_batch.detach().cpu().numpy().reshape(-1, self.d)
-        else:
-            p_flat = np.zeros((r_flat.shape[0], self.d), dtype=np.float64)
+        has_prior = x_prior_batch is not None
+        p_flat = x_prior_batch.detach().cpu().numpy().reshape(-1, self.d) if has_prior else None
 
-        xs, Ns, ress = [], [], []
+        xs, xs_safe, Ns, ress, jumps, accs = [], [], [], [], [], []
         for i in range(r_flat.shape[0]):
-            out = self.relocalize_single(r_flat[i], p_flat[i], method=method)
+            prior_i = p_flat[i] if has_prior else None
+            out = self.relocalize_single(
+                r_flat[i],
+                x_prior=prior_i,
+                method=method,
+                apply_dual_gate=apply_dual_gate,
+                null_threshold=null_threshold,
+                max_kinematic_jump=max_kinematic_jump,
+            )
             xs.append(out["x_hat"])
+            xs_safe.append(out["x_safe"])
             Ns.append(out["N_hat"])
             ress.append(out["null_residual"])
+            jumps.append(out["jump_distance"])
+            accs.append(out["accepted"])
 
-        x_out = torch.tensor(np.stack(xs), dtype=dtype, device=device).reshape(*orig_shape, self.d)
-        N_out = torch.tensor(np.stack(Ns), dtype=torch.long, device=device).reshape(*orig_shape, self.K)
-        res_out = torch.tensor(np.array(ress), dtype=dtype, device=device).reshape(*orig_shape)
-        return x_out, N_out, res_out
+        return {
+            "x_hat": torch.tensor(np.stack(xs), dtype=dtype, device=device).reshape(*orig_shape, self.d),
+            "x_safe": torch.tensor(np.stack(xs_safe), dtype=dtype, device=device).reshape(*orig_shape, self.d),
+            "N_hat": torch.tensor(np.stack(Ns), dtype=torch.long, device=device).reshape(*orig_shape, self.K),
+            "null_residual": torch.tensor(np.array(ress), dtype=dtype, device=device).reshape(*orig_shape),
+            "jump_distance": torch.tensor(np.array(jumps), dtype=dtype, device=device).reshape(*orig_shape),
+            "accepted": torch.tensor(np.array(accs), dtype=torch.bool, device=device).reshape(*orig_shape),
+        }

@@ -1,9 +1,5 @@
 """
 8-Dimensional Unit Dual Quaternions for Coupled SE(3) Rigid-Body Dynamics.
-
-Represents 3D rotation (q_r) and 3D translation (q_d) as a single 8D algebraic
-element on the SE(3) manifold, eliminating scale/shear distortion in World Model
-rollouts while aligning naturally with 8D E8 lattice blocks.
 """
 
 import torch
@@ -31,10 +27,7 @@ def quat_conj(q: torch.Tensor) -> torch.Tensor:
 
 
 def from_rot_trans(q_r: torch.Tensor, trans: torch.Tensor) -> torch.Tensor:
-    """
-    Convert rotation quaternion q_r (..., 4) [w, x, y, z] and translation
-    trans (..., 3) into a unit 8D dual quaternion (..., 8) [q_r, q_d].
-    """
+    """Convert rotation quaternion q_r (..., 4) and translation trans (..., 3) into unit 8D dual quaternion."""
     q_r = q_r / (torch.norm(q_r, dim=-1, keepdim=True) + 1e-8)
     t_quat = torch.cat([torch.zeros_like(trans[..., :1]), trans], dim=-1)
     q_d = 0.5 * quat_mul(t_quat, q_r)
@@ -42,15 +35,11 @@ def from_rot_trans(q_r: torch.Tensor, trans: torch.Tensor) -> torch.Tensor:
 
 
 def normalize_dual_quaternion(dq: torch.Tensor) -> torch.Tensor:
-    """
-    Project arbitrary 8D neural network output strictly onto the unit
-    dual quaternion SE(3) manifold: ||q_r|| = 1 and <q_r, q_d> = 0.
-    """
+    """Project arbitrary 8D vector strictly onto the unit dual quaternion SE(3) manifold."""
     q_r, q_d = dq[..., :4], dq[..., 4:]
     norm_r = torch.norm(q_r, dim=-1, keepdim=True) + 1e-8
     q_r_unit = q_r / norm_r
     q_d_scaled = q_d / norm_r
-    # Enforce orthogonality <q_r, q_d> = 0
     dot = torch.sum(q_r_unit * q_d_scaled, dim=-1, keepdim=True)
     q_d_orth = q_d_scaled - dot * q_r_unit
     return torch.cat([q_r_unit, q_d_orth], dim=-1)

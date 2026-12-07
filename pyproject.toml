@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "modlattice3d"
+version = "0.2.0"
+description = "Multi-Periodic Modular Lattice Plugin (CRT + LLL + Dual-Gate + E8 + SE(3)) for 3D Spatial Intelligence & World Models"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.24.0",
+    "torch>=2.0.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["modlattice3d*"]

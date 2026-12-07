@@ -1,10 +1,9 @@
 """
 Exact Conway-Sloane E8 Lattice Vector Quantizer (PyTorch Drop-in Module).
 
-Quantizes latent vectors (in blocks of 8 dimensions, such as 8D Dual Quaternions
-or 3D World Model latent tokens) onto the E8 root lattice — the densest sphere
-packing in 8 dimensions (det(E8) = 1). Achieves ~0.65 dB (~14% lower MSE) over
-uniform scalar quantization Z^8 at identical point density / bitrate.
+Quantizes latent vectors (in blocks of 8 dimensions) onto the E8 root lattice —
+the densest sphere packing in 8D (det(E8) = 1). Achieves ~14% lower MSE (+0.65 dB)
+than uniform scalar quantization Z^8 at identical point density / bitrate.
 """
 
 import torch
@@ -12,11 +11,7 @@ import torch.nn as nn
 
 
 def decode_d8(u: torch.Tensor) -> torch.Tensor:
-    """
-    Exact O(1) nearest-point decoder for the D8 checkerboard lattice:
-    D8 = { v in Z^8 : sum(v) is even }.
-    Input shape: (..., 8)
-    """
+    """Exact O(1) nearest-point decoder for the D8 checkerboard lattice."""
     f = torch.round(u)
     diff = u - f
     parity = torch.remainder(torch.round(f.sum(dim=-1)).long(), 2)
@@ -34,11 +29,7 @@ def decode_d8(u: torch.Tensor) -> torch.Tensor:
 
 
 def decode_e8(u: torch.Tensor) -> torch.Tensor:
-    """
-    Exact Conway-Sloane nearest-point decoder for the E8 lattice:
-    E8 = D8 union (D8 + 0.5 * 1_8).
-    Input shape: (..., 8)
-    """
+    """Exact Conway-Sloane nearest-point decoder for E8 = D8 union (D8 + 0.5)."""
     q1 = decode_d8(u)
     q2 = decode_d8(u - 0.5) + 0.5
 
@@ -48,14 +39,7 @@ def decode_e8(u: torch.Tensor) -> torch.Tensor:
 
 
 class E8LatticeQuantizer(nn.Module):
-    """
-    Drop-in PyTorch E8 Lattice Vector Quantizer with Straight-Through Estimator (STE).
-
-    Args:
-        step_size (float): Initial quantization lattice scaling step.
-        learnable_step (bool): Whether to optimize the step size via backprop.
-        commitment_weight (float): Weight for VQ commitment loss ||z - sg(q)||^2.
-    """
+    """Drop-in PyTorch E8 Lattice Vector Quantizer with STE + learnable step."""
 
     def __init__(
         self,
@@ -76,12 +60,6 @@ class E8LatticeQuantizer(nn.Module):
         return torch.exp(self.log_step)
 
     def forward(self, z: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """
-        Quantize tensor z of shape (..., D) where D is a multiple of 8.
-        Returns:
-            z_q_ste: Quantized tensor with straight-through gradients, shape (..., D).
-            vq_loss: Codebook/step loss + commitment loss scalar.
-        """
         orig_shape = z.shape
         D = orig_shape[-1]
         if D % 8 != 0:
@@ -92,7 +70,6 @@ class E8LatticeQuantizer(nn.Module):
             z_blocks = (z / step).reshape(-1, 8)
             q_blocks = decode_e8(z_blocks)
 
-        # q remains differentiable w.r.t. step_size so log_step optimizes cleanly
         q = (q_blocks * step).reshape(orig_shape)
         step_loss = torch.mean((z.detach() - q) ** 2)
         commit_loss = self.commitment_weight * torch.mean((z - q.detach()) ** 2)
